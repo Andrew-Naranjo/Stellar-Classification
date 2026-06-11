@@ -1,0 +1,321 @@
+---
+title: "Stellar-Classification"
+format: html
+execute:
+  warning: false
+  message: false
+---
+
+
+```{r Libraries} 
+#| echo: false
+#| code-fold: true
+
+library(tidyverse)
+library(tidymodels)
+library(themis)
+library(workflowsets)
+library(workflows)
+library(parallel)
+library(doParallel)
+library(vip)
+library(xgboost)
+library(gt)
+library(GGally)
+tidymodels_prefer()
+```
+
+
+```{r echo=FALSE}
+train <- read_csv("data/train.csv")
+test <- read_csv("data/test.csv")
+
+train <- train |> 
+    mutate(across(c(10:12), as.factor ))
+
+test <- test |>
+    mutate(across(c(10:11), as.factor ))
+
+
+```
+
+Turned the character types into factors. Looking at our class variable, there are many more galaxies than QSOs and stars. We can try to downsample to prevent bias. Additionally, most of the continuous predictors seem to share a similar variance/shape, except redshift. Going to our typical methods, QDA most likely would not work well.
+
+```{r Class Plot}
+ggplot(train, aes(x = class)) +
+    geom_bar()
+```
+
+# Phase 1: Model Screening
+
+```{r Recipes}
+tree_base_rec <- recipe(class ~ ., data = train) |>
+    step_rm(id) |> 
+    step_dummy(all_nominal_predictors())
+
+# Curious to see if downsampling helps
+tree_down_rec <- tree_base_rec  |>
+    step_downsample(class)
+
+# KNN and Neural Networks benefit greatly from normalized and transformed predictors
+dense_rec <- tree_down_rec |> 
+    step_YeoJohnson(redshift) |> # Skews right so we use a transformation.
+    step_normalize(all_numeric_predictors())
+
+```
+
+```{r Specs} 
+
+cores <- parallel::detectCores()
+
+rf_spec <- rand_forest(
+    trees = 100,
+    mtry = tune(),
+    min_n = tune()
+) |> 
+    set_engine("ranger", num.threads = cores-1) |> 
+    set_mode("classification")
+
+xgb_spec <- boost_tree(
+  trees = 100,
+  tree_depth = tune(),  
+  learn_rate = tune()
+) |> 
+  set_engine("xgboost") |> 
+  set_mode("classification")
+
+knn_spec <- nearest_neighbor(
+    neighbors = tune(),   # Tunes k
+    weight_func = tune()  # Tune distance weighting function
+) |> 
+  set_engine("kknn") |> 
+  set_mode("classification")
+
+nn_spec <- mlp(
+  hidden_units = tune(), 
+  penalty = tune(),      # Regularization penalty
+  epochs = 100
+) |> 
+  set_engine("nnet") |> 
+  set_mode("classification")
+
+```
+
+
+```{r Workflows}
+tree_wf <- workflow_set(
+    preproc = list(base = tree_base_rec, down = tree_down_rec),
+    models = list(rf = rf_spec, xgb = xgb_spec)
+)
+
+dense_wf <- workflow_set(
+    preproc = list(dense = dense_rec),
+    models = list(knn = knn_spec, nn = nn_spec)
+)
+
+my_wf_set <- bind_rows(tree_wf, dense_wf)
+```
+
+
+In the following chunk, we use slice_sample() since the amount of data and testing the different models caused crashed to the computer.
+
+```{r Grids and Running}
+
+set.seed(777)
+
+train_sliced <- train |> 
+    group_by(class) |> 
+    slice_sample(prop = .5) |> 
+    ungroup()
+
+stellar_folds <- vfold_cv(train_sliced, v = 5, strata = class)
+stellar_metrics <- metric_set(bal_accuracy)
+
+if (file.exists("phase1_tuned_results.rds")) {
+  tuned_results <- readRDS("phase1_tuned_results.rds")
+} else {
+  tuned_results <- my_wf_set |> 
+    workflow_map(
+      fn = "tune_grid",
+      resamples = stellar_folds,
+      grid = 5,                  
+      metrics = stellar_metrics,
+      verbose = TRUE
+    )
+  saveRDS(tuned_results, "phase1_tuned_results.rds")
+}
+```
+
+
+```{r Results}
+rank_results(tuned_results, rank_metric = "bal_accuracy", select_best = TRUE)
+
+autoplot(tuned_results, rank_metric = "bal_accuracy", metric = "bal_accuracy")
+
+best_xgb_params <- extract_workflow_set_result(tuned_results, id = "down_xgb") |> 
+  select_best(metric = "bal_accuracy")
+
+final_xgb_wflow <- my_wf_set |> 
+  extract_workflow("down_xgb") |> 
+  finalize_workflow(best_xgb_params)
+
+```
+
+
+```{r Exporting}
+final_model_fit <- fit(final_xgb_wflow, data = train)
+
+final_model_predictions <- predict(final_model_fit, new_data = test)
+
+submission <- bind_cols(
+  test |> select(id),
+  final_model_predictions
+) |> 
+  rename(class = .pred_class)
+
+write_csv(submission, "submission.csv")
+
+```
+
+This submission resulted in a 0.95590 public score. In an effort to improve this, we can try to feature engineer a little bit while focusing on the recipe that we found to perform the best which was the downsampled XGBoost. 
+
+```{r VIP & Tree Plot}
+final_model_fit |>
+     extract_fit_parsnip() |> 
+     vip(geom = "point")
+
+final_model_fit |> 
+    extract_fit_engine() |> # Extract engine from final training fit
+    xgb.model.dt.tree() |> # Parse model into data table
+    filter(Node == 0) |>  # Interested in the root node
+    count(Feature, name = "Times_As_Root_Node") |> 
+    mutate(Pct_As_Root_Node = Times_As_Root_Node/sum(Times_As_Root_Node)) |> 
+    arrange(desc(Times_As_Root_Node)) |> 
+    gt() |> 
+    fmt_percent(columns = 3, decimal = 2) |>
+    cols_label(
+        Times_As_Root_Node = "# of Times as a Root Node",
+        Pct_As_Root_Node = "% as a Root Node"
+    ) 
+```
+
+We can also see from the variable importance plot that redshift and spectral type are the most important predictors. Redshift being the most important predictor is supported by the number of times it appeared as a root node too as seen on our table. 
+
+# Phase 2: Feature Engineering
+
+Discussion on the kaggle mentioned multicollinearity, skewness, and class imbalances. We've taken care of the latter two, however we can check the former with a correlation plot. 
+```{r Correlation Matrix}
+
+train |> 
+    select(-c(id, spectral_type, class, galaxy_population)) |>
+    ggcorr(
+        label = TRUE,
+        label_round = 2,
+        low = "blue",
+        mid = "white",
+        high = "red"
+    )
+
+```
+
+Additionally, we can see this relationship between. for example, u and g and the rest of the different bands of light. Since decision trees only split data orthogonally to an axis, i.e., either horizontally or vertically, it might be drawing an almost staircase to make the split. We can instead try to instead rotate the graph to make the line horizontal by subtracting the two points. This might improve performance in our model.
+
+```{r Multicollinearity Plots}
+train |> 
+    ggplot(aes(x = u, y = g, color = class)) +
+    geom_point() +
+    geom_smooth(method = "lm") +
+    labs(title = "Plot of u vs. g")
+
+train |> 
+    ggplot(aes(x = g, y = r, color = class)) +
+    geom_point() +
+    geom_smooth(method = "lm") +
+    labs(title = "Plot of g vs. r")
+
+train |> 
+    mutate(
+        u_g = u-g
+    ) |> 
+    ggplot(aes(x = u, y = u_g, color = class)) +
+    geom_point() +
+    geom_smooth(method = "lm") +
+    labs(title = "Plot of u vs. u-g")
+
+```
+
+
+```{r Recipe Update}
+# Previous recipe but with step mutation. Also, downsampling.
+core_rec <- recipe(class ~., data = train) |> 
+    step_rm(id) |> 
+    step_mutate(
+        u_g = u - g,
+        g_r = g - r,
+        r_i = r - i,
+        i_z = i - z
+    ) |> 
+    step_dummy(all_nominal_predictors()) |> 
+    step_downsample(class)
+
+xgb_spec <- boost_tree(
+  trees = 250, # Bumping this up a bit.
+  tree_depth = tune(),  
+  learn_rate = tune()
+) |> 
+  set_engine("xgboost") |> 
+  set_mode("classification")
+
+core_wf <- workflow_set(
+    preproc = list(core = core_rec),
+    models = list(xgb = xgb_spec))
+
+set.seed(777)
+
+train_sliced <- train |> 
+    group_by(class) |> 
+    slice_sample(prop = .5) |> 
+    ungroup()
+
+stellar_folds <- vfold_cv(train_sliced, v = 10, strata = class) # Upped folds and grids since we're only focused on XGBoost this time.
+stellar_metrics <- metric_set(bal_accuracy)
+
+if (file.exists("phase2_tuned_results.rds")) {
+  core_tuned_results <- readRDS("phase2_tuned_results.rds")
+} else {
+  core_tuned_results <- core_wf |> 
+    workflow_map(
+      fn = "tune_grid",
+      resamples = stellar_folds,
+      grid = 10,                  
+      metrics = stellar_metrics,
+      verbose = TRUE
+    )
+  saveRDS(core_tuned_results, "phase2_tuned_results.rds")
+}
+
+# Extraction
+best_core_params <- extract_workflow_set_result(core_tuned_results, id = "core_xgb") |> 
+  select_best(metric = "bal_accuracy")
+
+final_core_wflow <-core_wf |> 
+  extract_workflow("core_xgb") |> 
+  finalize_workflow(best_core_params)
+```
+
+
+```{r Fitting & Prediction}
+# Fitting this final model on full train data
+final_model_fit <- fit(final_core_wflow, data = train) 
+
+kaggle_predictions <- predict(final_model_fit, new_data = test)
+
+submission_core <- bind_cols(
+  test |> select(id),          
+  kaggle_predictions           
+) |> 
+  rename(class = .pred_class)  
+
+# 6. Export safely without row names
+write_csv(submission_core, "engineered_xgboost_submission.csv")
+```
